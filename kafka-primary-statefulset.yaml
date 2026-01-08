@@ -1,0 +1,154 @@
+# 主集群Kafka StatefulSet (H市，3节点)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: kafka
+spec:
+  serviceName: kafka
+  replicas: 3
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      # 初始化容器 - 修复权限
+      initContainers:
+      - name: init-permissions
+        image: rancher/mirrored-library-busybox:1.36.1
+        imagePullPolicy: IfNotPresent
+        command: ["sh", "-c", "mkdir -p /var/lib/kafka/logs && chown -R 1000:1000 /var/lib/kafka"]
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/kafka
+      containers:
+      - name: kafka
+        image: tcr.tree.be.wk/tree_public/kafka:2.10-0.10.2.2-4
+        imagePullPolicy: IfNotPresent
+        env:
+        # ========== 核心配置 ==========
+        - name: KAFKA_ZOOKEEPER_CONNECT
+          value: "zookeeper-0.zookeeper.kafka:28200,zookeeper-1.zookeeper.kafka:28200,zookeeper-2.zookeeper.kafka:28200"
+        - name: KAFKA_LISTENERS
+          value: "PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:9093"
+        - name: KAFKA_LOG_DIRS
+          value: "/var/lib/kafka/logs"
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: HOST_IP
+          value: "116.63.11.16"  # 主集群公网IP
+        # ========== JVM 优化 ==========
+        - name: KAFKA_HEAP_OPTS
+          value: "-Xmx4G -Xms2G"
+        # ========== 启动命令 ==========
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            # 获取Pod序号
+            POD_INDEX=${HOSTNAME##*-}
+            BROKER_ID=$((POD_INDEX))
+            
+            # 设置监听器
+            # PLAINTEXT: 外部访问（通过NodePort）
+            # INTERNAL: 集群内部通信
+            ADVERTISED_LISTENERS="PLAINTEXT://${HOST_IP}:30092,INTERNAL://${POD_NAME}.kafka.kafka.svc.cluster.local:9093"
+            
+            # 生成动态配置
+            cat > /usr/local/kafka/config/server.properties <<EOF
+            broker.id=${BROKER_ID}
+            zookeeper.connect=${KAFKA_ZOOKEEPER_CONNECT}
+            listeners=PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:9093
+            advertised.listeners=${ADVERTISED_LISTENERS}
+            listener.security.protocol.map=PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT
+            inter.broker.listener.name=INTERNAL
+            log.dirs=${KAFKA_LOG_DIRS}
+            num.partitions=3
+            default.replication.factor=3
+            min.insync.replicas=2
+            offsets.topic.replication.factor=3
+            transaction.state.log.replication.factor=3
+            transaction.state.log.min.isr=2
+            auto.create.topics.enable=false
+            EOF
+            
+            # 启动 Kafka
+            exec /usr/local/kafka/bin/kafka-server-start.sh /usr/local/kafka/config/server.properties
+        ports:
+        - containerPort: 9092
+          name: plaintext
+        - containerPort: 9093
+          name: internal
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/kafka
+        # 资源限制
+        resources:
+          limits:
+            memory: 6Gi
+            cpu: "2"
+          requests:
+            memory: 4Gi
+            cpu: "1"
+        # 存活探针
+        livenessProbe:
+          tcpSocket:
+            port: 9092
+          initialDelaySeconds: 60
+          periodSeconds: 20
+        # 就绪探针
+        readinessProbe:
+          tcpSocket:
+            port: 9092
+          initialDelaySeconds: 30
+          periodSeconds: 10
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: "local-path"
+      resources:
+        requests:
+          storage: 10Gi
+---
+# 主集群服务配置
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: kafka
+spec:
+  type: NodePort
+  selector:
+    app: kafka
+  ports:
+  - port: 9092
+    targetPort: 9092
+    nodePort: 30092
+    name: plaintext
+  - port: 9093
+    targetPort: 9093
+    name: internal
+---
+# Headless Service用于内部DNS发现
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-headless
+  namespace: kafka
+spec:
+  clusterIP: None
+  selector:
+    app: kafka
+  ports:
+  - port: 9093
+    name: internal

@@ -1,0 +1,122 @@
+---
+# Headless Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: zookeeper
+  namespace: kafka
+spec:
+  clusterIP: None
+  ports:
+  - name: client
+    port: 28200
+  - name: peer
+    port: 2888
+  - name: leader-election
+    port: 3888
+  selector:
+    app: zookeeper
+---
+# 修复启动问题的 StatefulSet
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zookeeper
+  namespace: kafka
+spec:
+  serviceName: zookeeper
+  replicas: 3
+  selector:
+    matchLabels:
+      app: zookeeper
+  template:
+    metadata:
+      labels:
+        app: zookeeper
+    spec:
+      # 移除可能导致问题的 hostAliases
+      initContainers:
+      - name: init-dir-and-id
+        image: rancher/mirrored-library-busybox:1.36.1
+        imagePullPolicy: IfNotPresent
+        command: 
+          - sh
+          - -c
+          - |
+            mkdir -p /data/zookeeper/data
+            mkdir -p /data/zookeeper/logs
+            pod_index=${HOSTNAME##*-}
+            echo $(($pod_index + 1)) > /data/zookeeper/data/myid
+            echo "Set myid to $(cat /data/zookeeper/data/myid) for $HOSTNAME"
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      containers:
+      - name: zookeeper
+        image: zookeeper:3.4.8
+        imagePullPolicy: Never
+        command: 
+          - sh
+          - -c
+          - |
+            # 简化启动脚本 - 关键修复！
+            # 生成配置文件
+            cat > /usr/local/zookeeper/conf/zoo.cfg <<EOF
+            tickTime=2000
+            initLimit=10
+            syncLimit=5
+            dataDir=/data/zookeeper/data
+            dataLogDir=/data/zookeeper/logs
+            clientPort=28200
+            maxClientCnxns=60
+            autopurge.snapRetainCount=3
+            autopurge.purgeInterval=1
+            # 网络绑定配置
+            clientPortAddress=0.0.0.0
+            quorumListenOnAllIPs=true
+            
+            # 集群服务器配置
+            server.1=zookeeper-0.zookeeper.kafka:2888:3888
+            server.2=zookeeper-1.zookeeper.kafka:2888:3888
+            server.3=zookeeper-2.zookeeper.kafka:2888:3888
+            EOF
+            
+            # 启动服务 - 直接调用避免脚本问题
+            echo "启动 Zookeeper..."
+            /usr/local/zookeeper/bin/zkServer.sh start-foreground
+        ports:
+        - containerPort: 28200
+          name: client
+        - containerPort: 2888
+          name: server
+        - containerPort: 3888
+          name: election
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        resources:
+          limits:
+            memory: "4Gi"  # 大幅降低内存要求
+            cpu: "500m"
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+        startupProbe:
+          tcpSocket:
+            port: 28200
+          initialDelaySeconds: 60  # 大幅增加初始化延迟
+          periodSeconds: 10
+          failureThreshold: 20     # 大幅增加失败阈值
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "kill -SIGTERM $(cat /data/zookeeper/data/zookeeper_server.pid)"]
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      storageClassName: "local-path"
+      resources:
+        requests:
+          storage: 10Gi

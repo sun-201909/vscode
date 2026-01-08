@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-mirrormaker-simple
+  namespace: kafka
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka-mirrormaker-simple
+  template:
+    metadata:
+      labels:
+        app: kafka-mirrormaker-simple
+    spec:
+      containers:
+      - name: mirrormaker
+        image: tcr.tree.be.wk/tree_public/kafka:2.10-0.10.2.2-4
+        command: 
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # 创建简单的配置文件
+          cat > /tmp/consumer.properties << EOF
+          bootstrap.servers=116.63.11.16:30092
+          group.id=mirrormaker-simple-group
+          auto.offset.reset=earliest
+          security.protocol=PLAINTEXT
+          EOF
+          
+          cat > /tmp/producer.properties << EOF
+          bootstrap.servers=kafka.kafka.svc.cluster.local:9092
+          security.protocol=PLAINTEXT
+          acks=1
+          EOF
+          
+          # 启动MirrorMaker
+          exec /usr/local/kafka/bin/kafka-mirror-maker.sh \
+            --consumer.config /tmp/consumer.properties \
+            --producer.config /tmp/producer.properties \
+            --whitelist="test-topic" \
+            --num.streams 1
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
