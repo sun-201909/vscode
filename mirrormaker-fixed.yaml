@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-mirrormaker-fixed
+  namespace: kafka
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka-mirrormaker-fixed
+  template:
+    metadata:
+      labels:
+        app: kafka-mirrormaker-fixed
+    spec:
+      containers:
+      - name: mirrormaker
+        image: tcr.tree.be.wk/tree_public/kafka:2.10-0.10.2.2-4
+        command: 
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # 1. 消费者配置（连接主集群）
+          # 必须包含所有三个外部端口，确保能找到分区的Leader
+          cat > /tmp/consumer.properties << EOF
+          bootstrap.servers=116.63.11.16:30092,116.63.11.16:30093,116.63.11.16:30094
+          group.id=mirrormaker-prod-group
+          auto.offset.reset=earliest
+          security.protocol=PLAINTEXT
+          exclude.internal.topics=true
+          EOF
+          
+          # 2. 生产者配置（连接本地从集群）
+          # 从集群内部使用 DNS 访问即可
+          cat > /tmp/producer.properties << EOF
+          bootstrap.servers=kafka.kafka.svc.cluster.local:9092
+          security.protocol=PLAINTEXT
+          acks=1
+          batch.size=16384
+          linger.ms=10
+          EOF
+          
+          echo "Starting MirrorMaker..."
+          echo "Syncing from: 116.63.11.16:30092,30093,30094"
+          echo "Syncing to:   kafka.kafka.svc.cluster.local:9092"
+          
+          # 3. 启动同步
+          # whitelist 请根据实际需要修改，支持正则，例如 ".*" 同步所有
+          exec /usr/local/kafka/bin/kafka-mirror-maker.sh \
+            --consumer.config /tmp/consumer.properties \
+            --producer.config /tmp/producer.properties \
+            --whitelist=".*" \
+            --num.streams 2
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
